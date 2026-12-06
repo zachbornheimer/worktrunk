@@ -44,7 +44,7 @@ jobs:
           crate: worktrunk
           version: "=0.83.0"
 
-      - name: Use fast D: drive for temp files
+      - name: Use the fast temp drive
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path "D:\tmp" | Out-Null
