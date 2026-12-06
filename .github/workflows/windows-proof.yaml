@@ -30,7 +30,7 @@ jobs:
       - name: Confirm checkout
         shell: bash
         run: |
-          test "$(git rev-parse HEAD)" = "5bdb5f9c554c8e675844f1bfc4b4ba16dfe5b2dc"
+          test "$(git rev-parse HEAD)" = '5bdb5f9c554c8e675844f1bfc4b4ba16dfe5b2dc'
           git rev-parse HEAD
           git status --porcelain
 
