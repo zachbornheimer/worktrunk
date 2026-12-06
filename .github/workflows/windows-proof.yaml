@@ -39,7 +39,7 @@ jobs:
           save-cache: "false"
 
       - name: Install wt
-        uses: baptiste0928/cargo-install@fdb8a0fed1138aeeeb10d3d3c1c427345a799f90 # v3.4.0
+        uses: baptiste0928/cargo-install@916aa2c680eb54f322199a9756e0699f98f10638 # v3.4.0
         with:
           crate: worktrunk
           version: "=0.83.0"
