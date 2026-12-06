@@ -1,0 +1,71 @@
+name: windows-proof
+
+# Fork-only second proof for ZYS-13557. This file is not part of
+# max-sixty/worktrunk#4990. It checks out the already-proven commit so a
+# second windows-2025 run does not move that pull request's head.
+on:
+  push:
+    branches: [ci/zys-13557-windows-proof]
+
+concurrency:
+  group: windows-proof-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RUSTFLAGS: -C debuginfo=0
+
+jobs:
+  test:
+    name: test (windows)
+    runs-on: windows-2025
+    steps:
+      - name: Checkout the proven commit
+        uses: actions/checkout@v7
+        with:
+          ref: 5bdb5f9c554c8e675844f1bfc4b4ba16dfe5b2dc
+          fetch-depth: 1
+
+      - name: Confirm checkout
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "5bdb5f9c554c8e675844f1bfc4b4ba16dfe5b2dc"
+          git rev-parse HEAD
+          git status --porcelain
+
+      - uses: ./.github/actions/test-setup
+        with:
+          save-cache: "false"
+
+      - name: Install wt
+        uses: baptiste0928/cargo-install@v3
+        with:
+          crate: worktrunk
+          version: "=0.83.0"
+
+      - name: Use fast D: drive for temp files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "D:\tmp" | Out-Null
+          echo "TEMP=D:\tmp" >> $env:GITHUB_ENV
+          echo "TMP=D:\tmp" >> $env:GITHUB_ENV
+
+      - name: Full test suite
+        run: wt hook pre-merge --yes insta
+
+      - name: Verify clean working tree
+        shell: bash
+        run: |
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "::error::tests left files behind in the working tree:"
+            git status --porcelain
+            exit 1
+          fi
+
+      - name: Upload test timing
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: junit-windows
+          path: target/nextest/default/junit.xml
