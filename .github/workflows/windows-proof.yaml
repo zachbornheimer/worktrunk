@@ -65,7 +65,7 @@ jobs:
 
       - name: Upload test timing
         if: always()
-        uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf7e96662e9a9a0a1c5e # v4.6.2
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: junit-windows
           path: target/nextest/default/junit.xml
