@@ -15,12 +15,14 @@
 //!
 //! [`stage_worktree_removal`]: crate::git::stage_worktree_removal
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
+use dunce::canonicalize;
 
 use super::{GitError, RefSnapshot, Repository, TempIndex, WorkingTree};
-use crate::git::{git_path_from_bytes, path_dir_name};
+use crate::git::{git_path_from_bytes, git_path_from_output, path_dir_name};
 
 /// Something a worktree holds that deleting its directory would lose.
 #[derive(Debug, Clone)]
@@ -31,10 +33,24 @@ pub enum LostWork {
     UncommittedChanges(Vec<String>),
     /// Commits of a detached worktree that no ref holds.
     Commits(Box<UnreferencedCommits>),
+    /// Commits made in this submodule that no remote-tracking branch has.
+    SubmoduleCommits(Submodule),
     /// A separate repository, as a clone made in the worktree leaves, with
     /// changes or commits that are nowhere else.
     Clone,
 }
+
+/// A submodule whose repository goes with the worktree.
+#[derive(Debug, Clone)]
+pub struct Submodule {
+    /// Its path in the worktree, or its name in git's store with no checkout.
+    pub name: String,
+    /// The checkout, or without one the repository.
+    pub path: PathBuf,
+}
+
+/// What a commit pushed or fetched is reachable from.
+const REMOTES: [&str; 3] = ["--not", "--remotes", "--"];
 
 /// A detached worktree's commits that are on no branch or tag, nor integrated.
 #[derive(Debug, Clone)]
@@ -56,6 +72,12 @@ impl LostWork {
             Self::Locked(None) => "is locked".to_string(),
             Self::UncommittedChanges(_) => "has uncommitted changes".to_string(),
             Self::Commits(commits) => commits.description(),
+            Self::SubmoduleCommits(submodule) => {
+                format!(
+                    "has commits on no remote branch in submodule {}",
+                    submodule.name
+                )
+            }
             Self::Clone => "has changes or commits of its own".to_string(),
         }
     }
@@ -106,14 +128,14 @@ impl WorkingTree<'_> {
     /// Refuse to remove this worktree, on `branch`, over work of its own.
     pub fn ensure_own_work_kept(&self, branch: Option<&str>) -> anyhow::Result<()> {
         self.ensure_clean("remove worktree", branch, true)?;
-        match self.unreferenced_commits()? {
-            Some(commits) => Err(GitError::RemovalLosesWork {
+        match self.commits_lost_with_directory()? {
+            Some(work) => Err(GitError::RemovalLosesWork {
                 name: branch
                     .unwrap_or_else(|| path_dir_name(self.path()))
                     .to_string(),
                 path: self.path().to_path_buf(),
                 nested: None,
-                work: LostWork::Commits(Box::new(commits)),
+                work,
             }
             .into()),
             None => Ok(()),
@@ -184,9 +206,161 @@ impl WorkingTree<'_> {
         if !dirty_files.is_empty() {
             return Ok(Some(LostWork::UncommittedChanges(dirty_files)));
         }
+        self.commits_lost_with_directory()
+    }
+
+    fn commits_lost_with_directory(&self) -> anyhow::Result<Option<LostWork>> {
+        if let Some(commits) = self.unreferenced_commits()? {
+            return Ok(Some(LostWork::Commits(Box::new(commits))));
+        }
         Ok(self
-            .unreferenced_commits()?
-            .map(|commits| LostWork::Commits(Box::new(commits))))
+            .submodule_with_own_commits()?
+            .map(LostWork::SubmoduleCommits))
+    }
+
+    /// The first submodule with a commit or stash made in it that no
+    /// remote-tracking ref reaches.
+    ///
+    /// Reachability alone would refuse too much: a pin that `git submodule
+    /// update` fetched by id, as in a shallow submodule, is on no
+    /// remote-tracking ref either. That one entered the submodule's HEAD reflog
+    /// by a clone or checkout, and a commit made there by something else.
+    /// Commits this doesn't recognize, such as those only a reflog holds, get
+    /// the warning of [`Self::submodules_with_local_commits`].
+    pub fn submodule_with_own_commits(&self) -> anyhow::Result<Option<Submodule>> {
+        for git_dir in self.submodule_git_dirs()? {
+            // `[h]` since `refs/stash` as a glob would mean `refs/stash/*`.
+            let stash = "--glob=refs/stas[h]";
+            let tips = ["HEAD", "--branches", "--tags", stash];
+            let unpushed = self.submodule_git(
+                &git_dir,
+                &[&["rev-list", "--ignore-missing"], &tips[..], &REMOTES].concat(),
+            )?;
+            if unpushed.is_empty() {
+                continue;
+            }
+            let unpushed: HashSet<&str> = unpushed.lines().collect();
+            let log = [
+                "log",
+                "-g",
+                "--no-show-signature",
+                "--format=%H %gs",
+                "HEAD",
+            ];
+            let reflogs = self.submodule_git(&git_dir, &[&log[..], &[stash, "--"]].concat())?;
+            let made_here = reflogs.lines().any(|line| {
+                let (commit, action) = line.split_once(' ').unwrap_or((line, ""));
+                let fetched = ["clone:", "checkout:", "branch:", "reset:"]
+                    .iter()
+                    .any(|prefix| action.starts_with(prefix));
+                !fetched && unpushed.contains(commit)
+            });
+            if made_here {
+                return Ok(Some(self.submodule(git_dir)?));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Submodules holding commits that no remote-tracking ref reaches.
+    /// Reflog-only commits count: removing the worktree deletes a module store
+    /// along with them. A shallow or SHA-fetched pin can report commits a remote
+    /// does hold.
+    pub fn submodules_with_local_commits(&self) -> anyhow::Result<Vec<Submodule>> {
+        let mut found = Vec::new();
+        for git_dir in self.submodule_git_dirs()? {
+            let args = ["rev-list", "--max-count=1", "--all", "--reflog"];
+            let commits = self.submodule_git(&git_dir, &[&args[..], &REMOTES].concat())?;
+            if !commits.is_empty() {
+                found.push(self.submodule(git_dir)?);
+            }
+        }
+        Ok(found)
+    }
+
+    /// The submodule repositories that go with this worktree, nested ones
+    /// included. Git keeps them in this worktree's git dir, also after `git
+    /// submodule deinit` and where the branch no longer has the submodule, so
+    /// that is where to look. `git submodule foreach` misses those, and stops at
+    /// a gitlink that `.gitmodules` doesn't map. A submodule added from an
+    /// existing clone, or a clone committed by mistake, keeps its repository in
+    /// the worktree instead.
+    fn submodule_git_dirs(&self) -> anyhow::Result<Vec<PathBuf>> {
+        let root = self.root()?;
+        let mut pending = vec![self.git_dir()?.join("modules")];
+        let mut found = Vec::new();
+        let entries =
+            self.run_command_bytes(&["ls-files", "--stage", "--full-name", "-z", "--", ":/"])?;
+        for entry in entries.split(|byte| *byte == 0) {
+            if entry.starts_with(b"160000 ")
+                && let Some(tab) = entry.iter().position(|byte| *byte == b'\t')
+            {
+                let git_dir = root
+                    .join(git_path_from_bytes(&entry[tab + 1..])?)
+                    .join(".git");
+                if git_dir.is_dir() {
+                    pending.push(git_dir);
+                }
+            }
+        }
+        while let Some(dir) = pending.pop() {
+            // A submodule's name can contain a slash, so one may be further down.
+            if dir.join("HEAD").is_file() && dir.join("objects").is_dir() {
+                pending.push(dir.join("modules"));
+                found.push(dir);
+            } else if dir.is_dir() {
+                for entry in std::fs::read_dir(&dir)
+                    .with_context(|| format!("Failed to read {}", dir.display()))?
+                {
+                    let entry = entry?;
+                    if entry.file_type()?.is_dir() {
+                        pending.push(entry.path());
+                    }
+                }
+            }
+        }
+        found.sort();
+        Ok(found)
+    }
+
+    /// Run git on a submodule's repository. Its `core.worktree` names a checkout
+    /// that may be gone, which git would fail on.
+    fn submodule_git(&self, git_dir: &Path, args: &[&str]) -> anyhow::Result<String> {
+        self.repo()
+            .worktree_at(git_dir)
+            .run_command(&[&["--git-dir=.", "--work-tree=."], args].concat())
+    }
+
+    /// Name the submodule at `git_dir` by its checkout, if it has one.
+    fn submodule(&self, git_dir: PathBuf) -> anyhow::Result<Submodule> {
+        let root = self.root()?;
+        let checkout = if git_dir.ends_with(".git") {
+            git_dir.parent().map(Path::to_path_buf)
+        } else {
+            let configured = self.repo().worktree_at(&git_dir).run_command_output(&[
+                "config",
+                "--file",
+                "config",
+                "core.worktree",
+            ])?;
+            // Unset, as `git submodule deinit` leaves it, exits 1.
+            configured
+                .status
+                .success()
+                .then(|| git_path_from_output(&configured.stdout))
+                .transpose()?
+                .and_then(|configured| canonicalize(git_dir.join(configured)).ok())
+                .filter(|path| path.join(".git").exists())
+        };
+        let (path, relative_to) = match checkout {
+            Some(path) => (path, root),
+            None => (git_dir, self.git_dir()?.join("modules")),
+        };
+        let name = path.strip_prefix(&relative_to).unwrap_or(&path);
+        Ok(Submodule {
+            name: name.to_string_lossy().into_owned(),
+            path,
+        })
     }
 
     /// The commits of a detached HEAD that go with this worktree. A branch holds

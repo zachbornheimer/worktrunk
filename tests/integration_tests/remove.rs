@@ -5675,47 +5675,282 @@ fn test_remove_foreground_with_submodules(mut repo: TestRepo) {
     assert!(!stderr.contains("has commits on no remote"), "{stderr}");
 }
 
-/// A submodule commit reachable from no remote-tracking ref lives only in the
-/// worktree's module store, so removal warns before deleting it, and still
-/// removes: shallow or SHA-fetched pins can look the same.
-#[rstest]
-fn test_remove_warns_about_local_submodule_commits(mut repo: TestRepo) {
-    let worktree_path = add_worktree_with_submodule(&mut repo, "feature-submod-local");
+fn commit_in_submodule(repo: &TestRepo, worktree_path: &std::path::Path) -> String {
     let submodule = worktree_path.join("submod");
     repo.run_git_in(&submodule, &["commit", "--allow-empty", "-m", "local only"]);
-    // Record the new pin, so the worktree itself is clean.
-    repo.run_git_in(&worktree_path, &["commit", "-am", "bump submod"]);
+    repo.run_git_in(worktree_path, &["commit", "-am", "bump submod"]);
+    submodule_head(repo, worktree_path)
+}
 
+fn submodule_head(repo: &TestRepo, worktree_path: &std::path::Path) -> String {
+    let output = repo
+        .git_command()
+        .args(["rev-parse", "HEAD"])
+        .current_dir(worktree_path.join("submod"))
+        .run()
+        .unwrap();
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+fn stderr_of(output: &std::process::Output) -> String {
+    String::from_utf8_lossy(&output.stderr)
+        .ansi_strip()
+        .into_owned()
+}
+
+/// A submodule commit on no remote lives only in the worktree's module store,
+/// so removal refuses, as `git worktree remove` does, and `--force` consents.
+#[rstest]
+fn test_remove_refuses_local_submodule_commits(mut repo: TestRepo) {
+    let worktree_path = add_worktree_with_submodule(&mut repo, "feature");
+    commit_in_submodule(&repo, &worktree_path);
+
+    let mut cmd = make_snapshot_cmd(&repo, "remove", &["feature"], None);
+    assert_cmd_snapshot!(cmd);
+    assert!(worktree_path.join("submod/sub.txt").exists());
+
+    // Prune picks its own targets, so it leaves this one, and says why.
+    repo.run_git(&["merge", "--ff-only", "feature"]);
     let output = repo
         .wt_command()
-        .args(["remove", "--foreground", "feature-submod-local"])
+        .args(["step", "prune", "--min-age=0s", "--foreground"])
         .output()
         .unwrap();
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    assert!(worktree_path.exists(), "{}", stderr_of(&output));
+    assert!(
+        stderr_of(&output)
+            .contains("Skipped feature (has commits on no remote branch in submodule submod)"),
+        "{}",
+        stderr_of(&output)
+    );
 
-    let stderr = String::from_utf8_lossy(&output.stderr)
-        .ansi_strip()
-        .into_owned();
+    cmd = make_snapshot_cmd(
+        &repo,
+        "remove",
+        &["--force", "--foreground", "feature"],
+        None,
+    );
+    let output = cmd.output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(stderr_of(&output).contains("Submodule submod has commits on no remote"));
+    assert!(!worktree_path.exists());
+}
+
+/// The commit goes with the worktree's git dir, wherever the checkout is: after
+/// `git submodule deinit`, on a branch without the submodule, or beside a gitlink
+/// that `.gitmodules` doesn't map, where `git submodule foreach` stops.
+#[rstest]
+#[case::deinitialized(&["submodule deinit --force submod"], "modules/submod")]
+#[case::removed(
+    &["rm --force submod", "commit -m Drop"],
+    "modules/submod"
+)]
+#[case::unmapped_gitlink(
+    &["update-index --add --cacheinfo 160000,COMMIT,aaa", "commit -m Gitlink"],
+    "submod"
+)]
+fn test_remove_refuses_submodule_commits_out_of_sight(
+    mut repo: TestRepo,
+    #[case] commands: &[&str],
+    #[case] push_from: &str,
+) {
+    let worktree_path = add_worktree_with_submodule(&mut repo, "feature");
+    let commit = commit_in_submodule(&repo, &worktree_path);
+    for command in commands {
+        let command = command.replace("COMMIT", &commit);
+        let args: Vec<&str> = command.split(' ').collect();
+        repo.run_git_in(&worktree_path, &args);
+    }
+    // Git makes an empty directory for a gitlink.
+    std::fs::create_dir_all(worktree_path.join("aaa")).unwrap();
+
+    let remove = |force: &[&str]| {
+        repo.wt_command()
+            .args(["remove", "--foreground", "feature"])
+            .args(force)
+            .output()
+            .unwrap()
+    };
+    let output = remove(&[]);
+    let stderr = stderr_of(&output);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("it has commits on no remote branch in submodule submod"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("{push_from} to a branch it fetches")),
+        "{stderr}"
+    );
+
+    let output = remove(&["--force"]);
+    let stderr = stderr_of(&output);
     assert!(output.status.success(), "{stderr}");
     assert!(
-        stderr.contains(
-            "Submodule submod has commits on no remote; removing the worktree deletes them"
-        ),
+        stderr.contains("Submodule submod has commits on no remote branch"),
         "{stderr}"
     );
     assert!(!worktree_path.exists());
 }
 
+/// A `pre-remove` hook runs after planning, so removal asks again before the
+/// worktree goes.
+#[rstest]
+#[case::foreground(&["--foreground"])]
+#[case::background(&[])]
+fn test_remove_refuses_submodule_commit_made_by_hook(mut repo: TestRepo, #[case] args: &[&str]) {
+    let worktree_path = add_worktree_with_submodule(&mut repo, "feature");
+    repo.write_test_config(
+        r#"[pre-remove]
+bump = "git -C submod commit --allow-empty -m late && git commit -am bump"
+"#,
+    );
+    let output = repo
+        .wt_command()
+        .args(["remove", "--yes", "feature"])
+        .args(args)
+        .output()
+        .unwrap();
+    let stderr = stderr_of(&output);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("it has commits on no remote branch in submodule submod"),
+        "{stderr}"
+    );
+    assert!(worktree_path.join("submod/sub.txt").exists());
+}
+
+/// Merging can put a submodule commit's pin on the target while the worktree
+/// holds the only copy of the commit, so merge keeps the worktree.
+#[rstest]
+fn test_merge_keeps_worktree_with_local_submodule_commits(mut repo: TestRepo) {
+    let worktree_path = add_worktree_with_submodule(&mut repo, "feature");
+    let commit = commit_in_submodule(&repo, &worktree_path);
+
+    let mut cmd = make_snapshot_cmd(&repo, "merge", &["--format=json"], Some(&worktree_path));
+    assert_cmd_snapshot!(cmd);
+
+    assert_eq!(repo.git_output(&["rev-parse", "main:submod"]), commit);
+    assert_eq!(submodule_head(&repo, &worktree_path), commit);
+
+    // Pushed, the commit no longer keeps the worktree.
+    repo.run_git_in(
+        &worktree_path.join("submod"),
+        &["push", "origin", "HEAD:refs/heads/pushed"],
+    );
+    cmd = make_snapshot_cmd(&repo, "remove", &["--foreground", "feature"], None);
+    assert!(cmd.output().unwrap().status.success());
+    assert!(!worktree_path.exists());
+}
+
+/// A pin that `git submodule update` fetches by SHA, as a shallow submodule
+/// pinned behind its branch's tip does, sits under no remote-tracking ref but
+/// came from the remote. Neither the current pin nor an earlier one needs
+/// `--force`, though a warning says what goes. A commit made on top of one does.
+#[rstest]
+#[case::fetched_pins(false)]
+#[case::commit_on_a_fetched_pin(true)]
+fn test_remove_tells_fetched_submodule_pins_from_commits(mut repo: TestRepo, #[case] commit: bool) {
+    let worktree_path = add_worktree_with_submodule(&mut repo, "feature");
+    repo.run_git_in(
+        &worktree_path,
+        &["submodule", "deinit", "--force", "submod"],
+    );
+    let git_dir = repo.git_output(&["rev-parse", "--absolute-git-dir"]);
+    std::fs::remove_dir_all(
+        std::path::Path::new(&git_dir).join("worktrees/repo.feature/modules/submod"),
+    )
+    .unwrap();
+
+    let source = repo.root_path().parent().unwrap().join("sub-source");
+    repo.run_git_in(
+        &source,
+        &["config", "uploadpack.allowAnySHA1InWant", "true"],
+    );
+    let mut pins = Vec::new();
+    for message in ["one", "two", "three"] {
+        repo.run_git_in(&source, &["commit", "--allow-empty", "-m", message]);
+        let head = repo
+            .git_command()
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&source)
+            .run()
+            .unwrap();
+        pins.push(String::from_utf8_lossy(&head.stdout).trim().to_string());
+    }
+    // `--depth` is ignored for a plain local path.
+    let url = format!("file://{}", source.to_str().unwrap().replace('\\', "/"));
+    repo.run_git_in(&worktree_path, &["config", "submodule.submod.url", &url]);
+    for pin in &pins[..2] {
+        repo.run_git_in(
+            &worktree_path,
+            &[
+                "update-index",
+                "--cacheinfo",
+                &format!("160000,{pin},submod"),
+            ],
+        );
+        repo.run_git_in(&worktree_path, &["commit", "-m", "move pin"]);
+        repo.run_git_in(
+            &worktree_path,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "update",
+                "--init",
+                "--depth",
+                "1",
+            ],
+        );
+    }
+    let submodule = worktree_path.join("submod");
+    let unreachable = repo
+        .git_command()
+        .args(["rev-list", "--all", "--not", "--remotes"])
+        .current_dir(&submodule)
+        .run()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&unreachable.stdout).trim(),
+        pins[1],
+        "the pin should be under no remote-tracking ref"
+    );
+    if commit {
+        commit_in_submodule(&repo, &worktree_path);
+    }
+
+    let output = repo
+        .wt_command()
+        .args(["remove", "--foreground", "feature"])
+        .output()
+        .unwrap();
+    let stderr = stderr_of(&output);
+    assert_eq!(output.status.success(), !commit, "{stderr}");
+    assert_eq!(worktree_path.exists(), commit);
+}
+
 /// The `--force` backup holds a submodule only as its checked-out commit's id,
 /// so removal says when files or commits inside one go without a copy.
 #[rstest]
-#[case::edited("sub.txt", Some("uncommitted changes"))]
-#[case::untracked("new.txt", Some("uncommitted changes"))]
-#[case::unpushed("", Some("commits that are on no remote"))]
+#[case::edited(
+    "sub.txt",
+    Some("Backup leaves out uncommitted changes in submodule submod")
+)]
+#[case::untracked(
+    "new.txt",
+    Some("Backup leaves out uncommitted changes in submodule submod")
+)]
+#[case::unpushed(
+    "",
+    Some("Submodule submod has commits on no remote branch; removing the worktree deletes them")
+)]
 #[case::pushed_pin("pushed", None)]
 fn test_remove_force_names_submodules_the_backup_leaves_out(
     mut repo: TestRepo,
     #[case] change: &str,
-    #[case] left_out: Option<&str>,
+    #[case] warning: Option<&str>,
 ) {
     let worktree_path = add_worktree_with_submodule(&mut repo, "feature-submod-dirty");
     let submodule = worktree_path.join("submod");
@@ -5741,14 +5976,10 @@ fn test_remove_force_names_submodules_the_backup_leaves_out(
     assert!(stderr.contains("Backup created"), "{stderr}");
     let warnings: Vec<_> = stderr
         .lines()
-        .filter(|line| line.contains("Backup leaves out"))
-        .map(String::from)
+        .filter_map(|line| line.strip_prefix("▲ "))
+        .filter(|line| line.contains("ubmodule"))
         .collect();
-    let expected: Vec<_> = left_out
-        .map(|left_out| format!("▲ Backup leaves out {left_out} in submodule submod"))
-        .into_iter()
-        .collect();
-    assert_eq!(warnings, expected);
+    assert_eq!(warnings, Vec::from_iter(warning));
     assert!(!worktree_path.exists());
 }
 

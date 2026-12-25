@@ -530,31 +530,20 @@ pub fn stage_worktree_removal(
                         _ => error
                             .context("Failed to back up uncommitted changes; worktree not removed"),
                     })?;
-                // The backup holds a submodule only as the id of its commit.
                 let changed_submodules = worktree.submodules_with_uncommitted_changes()?;
-                let unpushed_submodules = match worktree.submodules_with_local_commits() {
-                    Err(error) if killed_by_signal(&error) => return Err(error),
-                    // `--force` also removes a worktree with a broken submodule.
-                    submodules => submodules.unwrap_or_default(),
-                };
                 eprintln!(
                     "{}",
                     warning_message("Discarding uncommitted changes (--force):")
                 );
                 eprintln!("{}", format_with_gutter(&dirty_files.join("\n"), None));
                 backup.print_recovery_hints(repo)?;
-                for (left_out, submodules) in [
-                    ("uncommitted changes", changed_submodules),
-                    ("commits that are on no remote", unpushed_submodules),
-                ] {
-                    for submodule in submodules {
-                        eprintln!(
-                            "{}",
-                            warning_message(cformat!(
-                                "Backup leaves out {left_out} in submodule <bold>{submodule}</>"
-                            ))
-                        );
-                    }
+                for submodule in changed_submodules {
+                    eprintln!(
+                        "{}",
+                        warning_message(cformat!(
+                            "Backup leaves out uncommitted changes in submodule <bold>{submodule}</>"
+                        ))
+                    );
                 }
             }
             // A clone committed as a gitlink leaves the worktree clean.
