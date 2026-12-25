@@ -1390,43 +1390,13 @@ impl<'a> WorkingTree<'a> {
     ///
     /// Uses `git submodule status --recursive` and parses its stable single-character
     /// status prefix instead of relying on human-readable git error messages.
-    /// That fails on a gitlink that `.gitmodules` doesn't map; see
-    /// [`Self::submodules_with_local_commits`].
+    /// That fails on a gitlink that `.gitmodules` doesn't map. Forgive it where no
+    /// gitlink has a repository checked out, so there is nothing to report.
     pub fn has_initialized_submodules(&self) -> anyhow::Result<bool> {
-        match self.run_command(&["submodule", "status", "--recursive"]) {
-            Ok(output) => Ok(has_initialized_submodules_from_status(&output)),
-            Err(error) => self.unless_no_gitlink_is_populated(error).map(|()| false),
-        }
-    }
-
-    /// Initialized submodules, recursively, holding commits that no
-    /// remote-tracking ref reaches, by display path. Reflog-only commits
-    /// count: removing the worktree deletes a module store along with them.
-    /// A shallow or SHA-fetched pin can report commits a remote does hold.
-    ///
-    /// `git submodule foreach` fails on a gitlink that `.gitmodules` doesn't map.
-    /// That matters only when some gitlink holds a repository: with none, there
-    /// are no commits to lose.
-    pub fn submodules_with_local_commits(&self) -> anyhow::Result<Vec<String>> {
-        let result = self.run_command(&[
-            "submodule",
-            "foreach",
-            "--quiet",
-            "--recursive",
-            r#"test -z "$(git rev-list --all --reflog --not --remotes --max-count=1)" || echo "$displaypath""#,
-        ]);
-        match result {
-            Ok(output) => Ok(output.lines().map(String::from).collect()),
-            Err(error) => self
-                .unless_no_gitlink_is_populated(error)
-                .map(|()| Vec::new()),
-        }
-    }
-
-    /// Forgive a failed `git submodule` command if no gitlink in the index has a
-    /// repository checked out at its path, so there is nothing it could have
-    /// reported.
-    fn unless_no_gitlink_is_populated(&self, error: anyhow::Error) -> anyhow::Result<()> {
+        let error = match self.run_command(&["submodule", "status", "--recursive"]) {
+            Ok(output) => return Ok(has_initialized_submodules_from_status(&output)),
+            Err(error) => error,
+        };
         #[cfg(unix)]
         crate::signal_forwarder::check_cancelled()?;
         let root = self.root()?;
@@ -1440,7 +1410,7 @@ impl<'a> WorkingTree<'a> {
             .any(|(_, path)| {
                 path.contains(char::REPLACEMENT_CHARACTER) || root.join(path).join(".git").exists()
             });
-        if populated { Err(error) } else { Ok(()) }
+        if populated { Err(error) } else { Ok(false) }
     }
 
     /// Submodules holding modified or untracked files, by path. Nothing recorded

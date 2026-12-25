@@ -2128,18 +2128,22 @@ fn handle_removed_worktree_output(
         return remove_removed_worktree_silently(&repo, &ctx, announcer);
     }
 
-    // `--force` already consents to losing what the worktree holds.
+    // `--force` may have been given for something else, and backs none of these
+    // up, so it hears of them too. It still removes a worktree Git can't read.
+    let local_submodules = repo
+        .worktree_at(ctx.worktree_path)
+        .submodules_with_local_commits();
     let local_submodules = if ctx.force_worktree {
-        Vec::new()
+        local_submodules.unwrap_or_default()
     } else {
-        repo.worktree_at(ctx.worktree_path)
-            .submodules_with_local_commits()?
+        local_submodules?
     };
     for submodule in local_submodules {
         eprintln!(
             "{}",
             warning_message(cformat!(
-                "Submodule <bold>{submodule}</> has commits on no remote; removing the worktree deletes them"
+                "Submodule <bold>{}</> has commits on no remote branch; removing the worktree deletes them",
+                submodule.name
             ))
         );
     }

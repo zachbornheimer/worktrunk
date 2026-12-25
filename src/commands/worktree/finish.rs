@@ -155,6 +155,16 @@ pub fn finish_after_merge(
             ))
         );
         false
+    } else if let Some(submodule) = repo.current_worktree().submodule_with_own_commits()? {
+        // The target may now pin a commit that only this worktree has.
+        eprintln!(
+            "{}",
+            info_message(cformat!(
+                "Worktree preserved (commits on no remote branch in submodule <bold>{}</>)",
+                submodule.name
+            ))
+        );
+        false
     } else if let Some(nested) = repo
         .current_worktree()
         .untracked_nested_worktrees()?

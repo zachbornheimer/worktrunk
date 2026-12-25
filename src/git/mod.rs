@@ -159,9 +159,9 @@ pub use repository::sha_cache;
 pub use repository::{
     Branch, BranchDiffSpec, CommitMessageDetail, InProgressOperation, IntegrationTargets, LostWork,
     PreparedDiff, RefSnapshot, Repository, ResolvedWorktree, SafetyBackup, Selector,
-    StaleWorktreeWork, TempIndex, UnreferencedCommits, WorkingTree, base_path, duplicated_branches,
-    is_valid_branch_name, normalize_selector, resolve_input_path, select_comparison_base,
-    set_base_path,
+    StaleWorktreeWork, Submodule, TempIndex, UnreferencedCommits, WorkingTree, base_path,
+    duplicated_branches, is_valid_branch_name, normalize_selector, resolve_input_path,
+    select_comparison_base, set_base_path,
 };
 pub use url::parse_owner_repo;
 pub use url::{GitRemoteUrl, GitRepoInfo, GitRepoProvider};

@@ -1571,6 +1571,13 @@ impl GitError {
                             "To keep {them}, run <underline>git -C {holder} branch NAME{start}</>; to discard {them}, run <underline>wt remove --force {holder}</>{first}"
                         )
                     }
+                    LostWork::SubmoduleCommits(submodule) => {
+                        let submodule = format_path_for_display(&submodule.path);
+                        let first = if nested.is_some() { " first" } else { "" };
+                        cformat!(
+                            "To keep them, push from <underline>{submodule}</> to a branch it fetches; to discard them, run <underline>wt remove --force {holder}</>{first}"
+                        )
+                    }
                     LostWork::Clone => cformat!(
                         "The <underline>--force</> backup can't hold them; move the repository out of <underline>{name}</> or delete it first"
                     ),
