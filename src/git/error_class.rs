@@ -375,6 +375,8 @@ mod tests {
             branch: "feature".into(),
             path: PathBuf::from("/repo.feature"),
             occupant: None,
+            displaced: true,
+            from_path_flag: false,
         };
         assert_eq!(
             anyhow::Error::from(occupied).class(),
@@ -499,6 +501,8 @@ mod tests {
             branch: "feature".into(),
             path: PathBuf::from("/repo.feature"),
             occupant: None,
+            displaced: true,
+            from_path_flag: false,
         };
         assert_eq!(status(occupied.into()), 6);
         assert_eq!(ErrorClass::from(Cancelled).exit_status(), 130);
