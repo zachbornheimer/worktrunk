@@ -576,7 +576,7 @@ impl<'a> WorkingTree<'a> {
 
     /// The branch HEAD names, read from git rather than the
     /// `CURRENT_BRANCHES` cache. `None` when HEAD is detached or git fails.
-    fn read_branch(&self) -> Option<String> {
+    pub(super) fn read_branch(&self) -> Option<String> {
         // rev-parse --symbolic-full-name returns "refs/heads/<branch>" on a branch,
         // or "HEAD" when detached. Fails on unborn branches (no commits yet),
         // so fall back to symbolic-ref which works in all cases except detached HEAD.
@@ -1511,8 +1511,12 @@ impl<'a> WorkingTree<'a> {
     /// inside submodules are not captured. The parent is `HEAD`, or none on an
     /// unborn branch, so the backup also retains the branch tip after the branch
     /// is deleted.
+    ///
+    /// Refuses over a nested clone with work of its own, which the snapshot
+    /// can't hold.
     pub fn create_removal_backup(&self, message: &str) -> anyhow::Result<SafetyBackup> {
         let index = self.staged_temp_index(crate::config::StageMode::All)?;
+        self.ensure_nested_clones_kept(&index)?;
         let tree = index.write_tree()?;
         let parent = self.head_sha()?;
         self.record_backup(&tree, parent.as_deref(), message)
@@ -1726,7 +1730,7 @@ impl TempIndex {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
-    fn run_command_output(
+    pub(super) fn run_command_output(
         &self,
         args: impl IntoIterator<Item = impl Into<String>>,
     ) -> anyhow::Result<std::process::Output> {
