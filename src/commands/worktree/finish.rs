@@ -155,6 +155,20 @@ pub fn finish_after_merge(
             ))
         );
         false
+    } else if let Some(nested) = repo
+        .current_worktree()
+        .untracked_nested_worktrees()?
+        .into_iter()
+        .next()
+    {
+        // `wt remove` refuses it without `--force`, and the merge has landed.
+        eprintln!(
+            "{}",
+            info_message(cformat!(
+                "Worktree preserved (contains worktree @ <bold>{nested}</>)"
+            ))
+        );
+        false
     } else {
         let current_wt = repo.current_worktree();
         current_wt.ensure_clean("remove worktree after merge", Some(current_branch), false)?;
