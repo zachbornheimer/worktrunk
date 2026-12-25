@@ -11,14 +11,13 @@
 //!
 //! [`stage_worktree_removal`]: crate::git::stage_worktree_removal
 
-use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
+use anyhow::Context;
 use dunce::canonicalize;
 
-use super::{GitError, Repository, WorkingTree, path_to_logging_context};
-use crate::git::{CommandError, path_dir_name};
-use crate::shell_exec::Cmd;
+use super::{GitError, Repository, WorkingTree};
+use crate::git::path_dir_name;
 
 /// Something a worktree holds that deleting its directory would lose.
 #[derive(Debug, Clone)]
@@ -27,10 +26,22 @@ pub enum LostWork {
     Locked(Option<String>),
     /// `git status --porcelain` lines.
     UncommittedChanges(Vec<String>),
-    /// Commits on a detached HEAD that no ref reaches.
-    Commits,
+    /// Commits of a detached worktree that no ref holds.
+    Commits(Box<UnreferencedCommits>),
     /// The repository both worktrees belong to.
     Repository,
+}
+
+/// A detached worktree's commits that are on no branch or tag, nor integrated.
+#[derive(Debug, Clone)]
+pub struct UnreferencedCommits {
+    pub count: usize,
+    /// The newest of them, one `git log --oneline` line each.
+    pub log: String,
+    /// The commits that keeping would hold them all, HEAD first if it is one.
+    pub tips: Vec<String>,
+    /// The first tip, abbreviated, unless it is HEAD.
+    pub start: Option<String>,
 }
 
 impl LostWork {
@@ -40,7 +51,11 @@ impl LostWork {
             Self::Locked(Some(reason)) => format!("is locked ({reason})"),
             Self::Locked(None) => "is locked".to_string(),
             Self::UncommittedChanges(_) => "has uncommitted changes".to_string(),
-            Self::Commits => "has commits on no branch".to_string(),
+            Self::Commits(commits) => {
+                let count = commits.count;
+                let noun = if count == 1 { "commit" } else { "commits" };
+                format!("has {count} {noun} on no branch or tag")
+            }
             Self::Repository => "holds this repository".to_string(),
         }
     }
@@ -74,9 +89,10 @@ impl Repository {
     /// `path`, as `git worktree remove` does.
     pub fn ensure_nested_work_kept(&self, path: &Path, branch: Option<&str>) -> anyhow::Result<()> {
         match self.nested_work(path)? {
-            Some((nested, work)) => Err(GitError::NestedWorkLost {
+            Some((nested, work)) => Err(GitError::RemovalLosesWork {
                 name: branch.unwrap_or_else(|| path_dir_name(path)).to_string(),
-                nested,
+                path: path.to_path_buf(),
+                nested: Some(nested),
                 work,
             }
             .into()),
@@ -88,7 +104,19 @@ impl Repository {
 impl WorkingTree<'_> {
     /// Refuse to remove this worktree, on `branch`, over work of its own.
     pub fn ensure_own_work_kept(&self, branch: Option<&str>) -> anyhow::Result<()> {
-        self.ensure_clean("remove worktree", branch, true)
+        self.ensure_clean("remove worktree", branch, true)?;
+        match self.unreferenced_commits()? {
+            Some(commits) => Err(GitError::RemovalLosesWork {
+                name: branch
+                    .unwrap_or_else(|| path_dir_name(self.path()))
+                    .to_string(),
+                path: self.path().to_path_buf(),
+                nested: None,
+                work: LostWork::Commits(Box::new(commits)),
+            }
+            .into()),
+            None => Ok(()),
+        }
     }
 
     fn work_lost_with_directory(&self) -> anyhow::Result<Option<LostWork>> {
@@ -100,32 +128,139 @@ impl WorkingTree<'_> {
             return Ok(Some(LostWork::UncommittedChanges(dirty_files)));
         }
         Ok(self
-            .has_unreferenced_commits()?
-            .then_some(LostWork::Commits))
+            .unreferenced_commits()?
+            .map(|commits| LostWork::Commits(Box::new(commits))))
     }
 
-    /// Whether HEAD is detached at a commit no ref reaches. A branch keeps its
-    /// commits when its worktree goes; a detached HEAD may be all that holds its
-    /// own. Asked from the common directory, since a worktree also lists its own
-    /// `refs/bisect/*`, which go with it.
-    fn has_unreferenced_commits(&self) -> anyhow::Result<bool> {
-        if self.read_branch().is_some() {
-            return Ok(false);
+    /// The commits of a detached HEAD that go with this worktree. A branch holds
+    /// its own, so there only an autostash can count.
+    ///
+    /// One of [`Self::detached_tips`] has such commits when no ref holds them,
+    /// unless their content is in the default branch, the same rule that decides
+    /// whether a branch is safe to delete. Commits that only HEAD's reflog still
+    /// holds, left behind by an earlier checkout, aren't looked for.
+    pub fn unreferenced_commits(&self) -> anyhow::Result<Option<UnreferencedCommits>> {
+        // Some refs don't count as holding a commit. Git keeps the bisect,
+        // rewritten and worktree refs per worktree, so they go too. The stash
+        // goes when it is popped, and the next backup moves a wt-backup ref on.
+        const NOT_HELD: [&str; 7] = [
+            "--not",
+            "--exclude=refs/bisect/*",
+            "--exclude=refs/rewritten/*",
+            "--exclude=refs/stash",
+            "--exclude=refs/worktree/*",
+            "--exclude=refs/wt-backup/*",
+            "--glob=refs/*",
+        ];
+        let count = |tips: &[&str]| -> anyhow::Result<usize> {
+            self.run_command(&[&["rev-list", "--count"], tips, &NOT_HELD].concat())?
+                .trim()
+                .parse()
+                .context("Failed to parse commit count")
+        };
+
+        let mut tips = Vec::new();
+        for tip in self.detached_tips()? {
+            if count(&[&tip])? > 0 && !self.is_integrated(&tip)? {
+                tips.push(tip);
+            }
         }
-        let Some(head) = self.head_sha()? else {
+        // Where `--autostash` put uncommitted changes until the operation ends.
+        let git_dir = self.git_dir()?;
+        tips.extend(
+            [
+                "rebase-merge/autostash",
+                "rebase-apply/autostash",
+                "MERGE_AUTOSTASH",
+            ]
+            .into_iter()
+            .filter_map(|file| std::fs::read_to_string(git_dir.join(file)).ok())
+            .map(|stash| stash.trim().to_string()),
+        );
+        let refs: Vec<&str> = tips.iter().map(String::as_str).collect();
+        let Some(first) = refs.first() else {
+            return Ok(None);
+        };
+
+        const SHOWN: usize = 10;
+        let total = count(&refs)?;
+        let limit = format!("-{SHOWN}");
+        let args = [
+            "log",
+            "--oneline",
+            "--no-decorate",
+            "--no-show-signature",
+            "--color=never",
+            &limit,
+        ];
+        let mut log = self
+            .run_command(&[&args, &refs[..], &NOT_HELD].concat())?
+            .trim_end()
+            .to_string();
+        if total > SHOWN {
+            log.push_str(&format!("\n… and {} more", total - SHOWN));
+        }
+        let at_head = self.head_sha()?.as_deref() == Some(*first);
+        let start = (!at_head)
+            .then(|| self.repo().short_sha(first))
+            .transpose()?;
+        Ok(Some(UnreferencedCommits {
+            count: total,
+            log,
+            start,
+            tips,
+        }))
+    }
+
+    /// The commits this worktree is at while HEAD is detached: HEAD, and where a
+    /// rebase or bisect in progress began, which it returns to when aborted.
+    /// Empty on a branch, and for a tip whose commit is missing.
+    ///
+    /// HEAD itself is asked, not the worktree list: during a rebase that list
+    /// names the branch being rebased, which holds none of the new commits.
+    pub fn detached_tips(&self) -> anyhow::Result<Vec<String>> {
+        let on_branch = self.run_command_output(&["symbolic-ref", "--quiet", "HEAD"])?;
+        if on_branch.status.success() {
+            return Ok(Vec::new());
+        }
+        let git_dir = self.git_dir()?;
+        let starts = [
+            "rebase-merge/orig-head",
+            "rebase-apply/orig-head",
+            "BISECT_START",
+        ]
+        .into_iter()
+        .filter_map(|file| std::fs::read_to_string(git_dir.join(file)).ok())
+        .map(|start| start.trim().to_string());
+        let mut tips: Vec<String> = Vec::new();
+        for revision in std::iter::once("HEAD".to_string()).chain(starts) {
+            let revision = format!("{revision}^{{commit}}");
+            let output = self.run_command_output(&[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+                &revision,
+            ])?;
+            let tip = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if output.status.success() && !tips.contains(&tip) {
+                tips.push(tip);
+            }
+        }
+        Ok(tips)
+    }
+
+    /// Whether the default branch has the content of `commit`. No verdict, as
+    /// when the default branch is gone, reads as no.
+    fn is_integrated(&self, commit: &str) -> anyhow::Result<bool> {
+        let Some(default_branch) = self.repo().default_branch() else {
             return Ok(false);
         };
-        let mut args: Vec<&OsStr> =
-            vec!["--git-dir".as_ref(), self.repo().git_common_dir().as_ref()];
-        args.extend(["for-each-ref", "--count=1", "--contains", &head].map(OsStr::new));
-        let output = Cmd::new("git")
-            .args(args)
-            .context(path_to_logging_context(self.path()))
-            .run()?;
-        if !output.status.success() {
-            let args = ["for-each-ref", "--contains", &head];
-            return Err(CommandError::from_failed_output("git", &args, &output).into());
-        }
-        Ok(output.stdout.is_empty())
+        let snapshot = self.repo().capture_refs()?;
+        Ok(matches!(
+            self.repo()
+                .integration_reason(&snapshot, commit, &default_branch),
+            Ok((_, Some(_)))
+        ))
     }
 }

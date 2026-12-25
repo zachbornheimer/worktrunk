@@ -600,11 +600,14 @@ pub enum GitError {
         path: PathBuf,
         reason: Option<String>,
     },
-    /// Removing a worktree would lose work in one inside its directory.
-    NestedWorkLost {
+    /// Removing a worktree would lose work it holds, or that one inside its
+    /// directory holds.
+    RemovalLosesWork {
         /// The worktree to remove: its branch, or its directory if detached.
         name: String,
-        nested: PathBuf,
+        path: PathBuf,
+        /// The worktree inside `path` that holds the work, when it isn't `path`.
+        nested: Option<PathBuf>,
         work: LostWork,
     },
     WorktreeContainsWorktree {
@@ -981,12 +984,18 @@ impl GitError {
                 cformat!("Cannot remove <bold>{branch}</>, worktree is locked{reason_text}")
             }
 
-            GitError::NestedWorkLost { name, nested, work } => {
-                let nested = format_path_for_display(nested);
+            GitError::RemovalLosesWork {
+                name, nested, work, ..
+            } => {
+                let holder = match nested {
+                    Some(nested) => {
+                        let nested = format_path_for_display(nested);
+                        cformat!("worktree inside it @ <bold>{nested}</>")
+                    }
+                    None => "it".to_string(),
+                };
                 let work = work.description();
-                cformat!(
-                    "Cannot remove <bold>{name}</>; worktree inside it @ <bold>{nested}</> {work}"
-                )
+                cformat!("Cannot remove <bold>{name}</>; {holder} {work}")
             }
 
             GitError::WorktreeContainsWorktree { name, nested } => {
@@ -1505,22 +1514,36 @@ impl GitError {
                 )
             }
 
-            GitError::NestedWorkLost { name, nested, work } => {
+            GitError::RemovalLosesWork {
+                name,
+                path,
+                nested,
+                work,
+            } => {
                 write!(f, "{}", error_message(self.title()))?;
-                let nested = format_path_for_display(nested);
+                let holder = format_path_for_display(nested.as_ref().unwrap_or(path));
                 let hint = match work {
                     LostWork::Locked(_) => {
-                        cformat!("To unlock, run <underline>git worktree unlock {nested}</>")
+                        cformat!("To unlock, run <underline>git worktree unlock {holder}</>")
                     }
                     LostWork::UncommittedChanges(files) => {
                         write!(f, "\n{}", format_with_gutter(&files.join("\n"), None))?;
                         cformat!(
-                            "Commit or stash them there, or to lose them, run <underline>wt remove --force {nested}</> first"
+                            "Commit or stash them there, or to lose them, run <underline>wt remove --force {holder}</> first"
                         )
                     }
-                    LostWork::Commits => cformat!(
-                        "To keep them on a branch, run <underline>git -C {nested} switch --create BRANCH</>"
-                    ),
+                    LostWork::Commits(commits) => {
+                        write!(f, "\n{}", format_with_gutter(&commits.log, None))?;
+                        let start = match &commits.start {
+                            Some(start) => format!(" {start}"),
+                            None => String::new(),
+                        };
+                        let them = if commits.count == 1 { "it" } else { "them" };
+                        let first = if nested.is_some() { " first" } else { "" };
+                        cformat!(
+                            "To keep {them}, run <underline>git -C {holder} branch NAME{start}</>; to discard {them}, run <underline>wt remove --force {holder}</>{first}"
+                        )
+                    }
                     LostWork::Repository => {
                         cformat!("Move the repository out of <bold>{name}</> first")
                     }

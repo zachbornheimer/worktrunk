@@ -506,7 +506,7 @@ fn check_one(
             }
         }
         Some(Err(error)) => match error.downcast_ref::<GitError>() {
-            Some(GitError::NestedWorkLost { nested, .. }) => (None, Some(nested.clone())),
+            Some(GitError::RemovalLosesWork { nested, .. }) => (None, nested.clone()),
             _ => (None, None),
         },
     };
