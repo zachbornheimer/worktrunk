@@ -517,7 +517,7 @@ impl RepositoryCliExt for Repository {
                 "rev-parse",
                 "--verify",
                 "--end-of-options",
-                &format!("{target}^{{commit}}"),
+                &format!("{}^{{commit}}", self.unambiguous_ref(target)?),
             ])?
             .trim()
             .to_string();
@@ -532,7 +532,7 @@ impl RepositoryCliExt for Repository {
                 "rev-list",
                 "--merges",
                 "--end-of-options",
-                &format!("{target}..{head}"),
+                &format!("{target_sha}..{head}"),
             ])?
             .trim()
             .to_string();

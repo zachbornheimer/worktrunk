@@ -552,6 +552,11 @@ pub enum GitError {
         branch: String,
         remote: String,
     },
+    /// A bare branch name that several remotes have and no local branch does.
+    BranchOnSeveralRemotes {
+        branch: String,
+        remotes: Vec<String>,
+    },
     WorktreePathOccupied {
         branch: String,
         path: PathBuf,
@@ -936,6 +941,13 @@ impl GitError {
 
             GitError::RemoteOnlyBranch { branch, remote } => {
                 cformat!("Branch <bold>{branch}</> exists only on remote ({remote}/{branch})")
+            }
+
+            GitError::BranchOnSeveralRemotes { branch, remotes } => {
+                cformat!(
+                    "Branch <bold>{branch}</> is on several remotes ({})",
+                    remotes.join(", ")
+                )
             }
 
             GitError::WorktreePathOccupied {
@@ -1353,6 +1365,19 @@ impl GitError {
                     error_message(&title),
                     hint_message(cformat!(
                         "To create a local worktree, run <underline>{cmd}</>"
+                    ))
+                )
+            }
+
+            GitError::BranchOnSeveralRemotes { branch, remotes } => {
+                let remote = &remotes[0];
+                write!(
+                    f,
+                    "{}\n{}",
+                    error_message(self.title()),
+                    hint_message(cformat!(
+                        "To choose one, name it as in <underline>{remote}/{branch}</>; to prefer one remote for every branch, run <underline>git config checkout.defaultRemote {}</>",
+                        escape(Cow::Borrowed(remote.as_str()))
                     ))
                 )
             }
