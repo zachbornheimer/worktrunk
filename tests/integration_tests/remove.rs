@@ -5415,6 +5415,53 @@ fn test_remove_warns_about_local_submodule_commits(mut repo: TestRepo) {
     assert!(!worktree_path.exists());
 }
 
+/// The `--force` backup holds a submodule only as its checked-out commit's id,
+/// so removal says when files or commits inside one go without a copy.
+#[rstest]
+#[case::edited("sub.txt", Some("uncommitted changes"))]
+#[case::untracked("new.txt", Some("uncommitted changes"))]
+#[case::unpushed("", Some("commits that are on no remote"))]
+#[case::pushed_pin("pushed", None)]
+fn test_remove_force_names_submodules_the_backup_leaves_out(
+    mut repo: TestRepo,
+    #[case] change: &str,
+    #[case] left_out: Option<&str>,
+) {
+    let worktree_path = add_worktree_with_submodule(&mut repo, "feature-submod-dirty");
+    let submodule = worktree_path.join("submod");
+    if change.is_empty() || change == "pushed" {
+        repo.run_git_in(&submodule, &["commit", "--allow-empty", "-m", "new pin"]);
+        if change == "pushed" {
+            repo.run_git_in(&submodule, &["push", "-q", "origin", "HEAD:refs/heads/pin"]);
+        }
+    } else {
+        std::fs::write(submodule.join(change), "uncommitted").unwrap();
+    }
+
+    let output = repo
+        .wt_command()
+        .args(["remove", "--force", "--foreground", "feature-submod-dirty"])
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8_lossy(&output.stderr)
+        .ansi_strip()
+        .into_owned();
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("Backup created"), "{stderr}");
+    let warnings: Vec<_> = stderr
+        .lines()
+        .filter(|line| line.contains("Backup leaves out"))
+        .map(String::from)
+        .collect();
+    let expected: Vec<_> = left_out
+        .map(|left_out| format!("▲ Backup leaves out {left_out} in submodule submod"))
+        .into_iter()
+        .collect();
+    assert_eq!(warnings, expected);
+    assert!(!worktree_path.exists());
+}
+
 /// Add a `submod` submodule cloned from a local source repository, then create
 /// a worktree for `branch` with that submodule initialized.
 fn add_worktree_with_submodule(repo: &mut TestRepo, branch: &str) -> PathBuf {
