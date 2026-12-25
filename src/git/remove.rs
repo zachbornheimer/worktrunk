@@ -545,7 +545,7 @@ pub fn stage_worktree_removal(
             }
         }
     } else {
-        worktree.ensure_clean("remove worktree", branch, true)?;
+        worktree.ensure_own_work_kept(branch)?;
     }
 
     stop_fsmonitor_daemon(&repo.worktree_at(worktree_path));

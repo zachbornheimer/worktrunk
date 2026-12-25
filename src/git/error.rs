@@ -22,6 +22,7 @@
 //!   emits its rendered output.
 
 use super::error_class::{ErrorCategory, ErrorClass};
+use super::repository::LostWork;
 use crate::config::HookSource;
 use std::borrow::Cow;
 use std::ffi::OsStr;
@@ -599,6 +600,13 @@ pub enum GitError {
         path: PathBuf,
         reason: Option<String>,
     },
+    /// Removing a worktree would lose work in one inside its directory.
+    NestedWorkLost {
+        /// The worktree to remove: its branch, or its directory if detached.
+        name: String,
+        nested: PathBuf,
+        work: LostWork,
+    },
     WorktreeContainsWorktree {
         /// The path `--clobber` would back up, formatted for display.
         name: String,
@@ -971,6 +979,14 @@ impl GitError {
                     _ => String::new(),
                 };
                 cformat!("Cannot remove <bold>{branch}</>, worktree is locked{reason_text}")
+            }
+
+            GitError::NestedWorkLost { name, nested, work } => {
+                let nested = format_path_for_display(nested);
+                let work = work.description();
+                cformat!(
+                    "Cannot remove <bold>{name}</>; worktree inside it @ <bold>{nested}</> {work}"
+                )
             }
 
             GitError::WorktreeContainsWorktree { name, nested } => {
@@ -1487,6 +1503,29 @@ impl GitError {
                         "To unlock, run <underline>git worktree unlock {path_display}</>"
                     ))
                 )
+            }
+
+            GitError::NestedWorkLost { name, nested, work } => {
+                write!(f, "{}", error_message(self.title()))?;
+                let nested = format_path_for_display(nested);
+                let hint = match work {
+                    LostWork::Locked(_) => {
+                        cformat!("To unlock, run <underline>git worktree unlock {nested}</>")
+                    }
+                    LostWork::UncommittedChanges(files) => {
+                        write!(f, "\n{}", format_with_gutter(&files.join("\n"), None))?;
+                        cformat!(
+                            "Commit or stash them there, or to lose them, run <underline>wt remove --force {nested}</> first"
+                        )
+                    }
+                    LostWork::Commits => cformat!(
+                        "To keep them on a branch, run <underline>git -C {nested} switch --create BRANCH</>"
+                    ),
+                    LostWork::Repository => {
+                        cformat!("Move the repository out of <bold>{name}</> first")
+                    }
+                };
+                write!(f, "\n{}", hint_message(hint))
             }
 
             GitError::WorktreeContainsWorktree { nested, .. } => {

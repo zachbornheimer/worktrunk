@@ -185,6 +185,7 @@ impl GitError {
             | GitError::CannotRemoveMainWorktree
             | GitError::CannotRemoveDefaultBranch { .. }
             | GitError::WorktreeLocked { .. }
+            | GitError::NestedWorkLost { .. }
             | GitError::WorktreeContainsWorktree { .. }
             | GitError::ConflictingChanges { .. }
             | GitError::NotFastForward { .. }

@@ -372,7 +372,10 @@ impl RepositoryCliExt for Repository {
         target_wt.ensure_holds_this_worktree()?;
 
         if !force_worktree {
-            target_wt.ensure_clean("remove worktree", branch_name.as_deref(), true)?;
+            // Before `ensure_clean`, which reports an untracked nested worktree
+            // as this one's change.
+            self.ensure_nested_work_kept(&worktree_path, branch_name.as_deref())?;
+            target_wt.ensure_own_work_kept(branch_name.as_deref())?;
         }
 
         // main_path: where post-remove hooks run from and background removal
