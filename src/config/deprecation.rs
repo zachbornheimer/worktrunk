@@ -1221,6 +1221,7 @@ fn decor_prefix_is_blank(decor: &toml_edit::Decor) -> bool {
 /// When the new key is already present it takes precedence: the deprecated
 /// key is removed without inverting it into a value. A non-bool old value is
 /// left in place for the unknown-field warning rather than silently dropped.
+/// The comments above and beside the old key move to the new one.
 ///
 /// Returns true if a migration was performed.
 fn migrate_negated_bool(table: &mut toml_edit::Table, old_key: &str, new_key: &str) -> bool {
@@ -1231,11 +1232,23 @@ fn migrate_negated_bool(table: &mut toml_edit::Table, old_key: &str, new_key: &s
     else {
         return false;
     };
-    table.remove(old_key);
-    if !table.contains_key(new_key) {
-        table.insert(new_key, toml_edit::value(!old_val));
+    if let Some((key, mut item)) = table.remove_entry(old_key)
+        && !table.contains_key(new_key)
+    {
+        if let Some(value) = item.as_value_mut() {
+            replace_value(value, !old_val);
+        }
+        let renamed = toml_edit::Key::new(new_key).with_leaf_decor(key.leaf_decor().clone());
+        table.insert_formatted(&renamed, item);
     }
     true
+}
+
+/// Replace `value`, keeping the whitespace and comment beside it.
+fn replace_value(value: &mut toml_edit::Value, new: impl Into<toml_edit::Value>) {
+    let decor = value.decor().clone();
+    *value = new.into();
+    *value.decor_mut() = decor;
 }
 
 /// The inline-table counterpart of [`migrate_negated_bool`], for a section
@@ -1250,9 +1263,12 @@ fn migrate_negated_bool_inline(
     let Some(old_val) = table.get(old_key).and_then(|v| v.as_bool()) else {
         return false;
     };
-    table.remove(old_key);
-    if !table.contains_key(new_key) {
-        table.insert(new_key, toml_edit::Value::from(!old_val));
+    if let Some((key, mut value)) = table.remove_entry(old_key)
+        && !table.contains_key(new_key)
+    {
+        replace_value(&mut value, !old_val);
+        let renamed = toml_edit::Key::new(new_key).with_leaf_decor(key.leaf_decor().clone());
+        table.insert_formatted(&renamed, value);
     }
     true
 }
@@ -3618,6 +3634,41 @@ no-ff = true
             result.contains("ff = false"),
             "merge.no-ff should have migrated to merge.ff = false; got:\n{result}"
         );
+    }
+
+    /// `wt config update` writes this result over the user's file, so the
+    /// comments on a line whose key is inverted stay on the line that replaces it.
+    #[test]
+    fn test_inverted_keys_keep_their_comments() {
+        let content = r#"[merge]
+# audit needs the branch history
+no-ff = true  # always a merge commit
+
+[switch]
+# the prompt breaks on cd
+no-cd = true # tmux
+"#;
+        insta::assert_snapshot!(migrate_content(content), @"
+        [merge]
+        # audit needs the branch history
+        ff = false  # always a merge commit
+
+        [switch]
+        # the prompt breaks on cd
+        cd = false # tmux
+        ");
+
+        let content = r#"merge = {
+  # audit needs the branch history
+  no-ff = true
+}
+"#;
+        insta::assert_snapshot!(migrate_content(content), @"
+        merge = {
+          # audit needs the branch history
+          ff = false
+        }
+        ");
     }
 
     /// Same shape for [select]: a malformed select value next to a valid
