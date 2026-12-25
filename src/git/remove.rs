@@ -525,7 +525,11 @@ pub fn stage_worktree_removal(
                 // only once the backup exists.
                 let backup = worktree
                     .create_removal_backup(&format!("{name} (remove --force)"))
-                    .context("Failed to back up uncommitted changes; worktree not removed")?;
+                    .map_err(|error| match error.downcast_ref() {
+                        Some(GitError::RemovalLosesWork { .. }) => error,
+                        _ => error
+                            .context("Failed to back up uncommitted changes; worktree not removed"),
+                    })?;
                 let lost_submodules = worktree.submodules_with_uncommitted_changes()?;
                 eprintln!(
                     "{}",
@@ -542,7 +546,8 @@ pub fn stage_worktree_removal(
                     );
                 }
             }
-            Ok(_) => {}
+            // A clone committed as a gitlink leaves the worktree clean.
+            Ok(_) => worktree.ensure_nested_clones_kept(&worktree.temp_index()?)?,
             Err(error) => {
                 if CommandError::find_in(&error).is_some_and(|error| error.signal.is_some()) {
                     return Err(error);
